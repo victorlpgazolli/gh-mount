@@ -7,7 +7,7 @@ use fuser::{
 };
 use libc::c_int;
 use libc::{EEXIST, ENOENT, ENOSYS, EPERM};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -31,6 +31,64 @@ impl GithubVirtualFileSystemPath {
         }
     }
 }
+
+fn is_valid_github_username(username: &str) -> bool {
+    if username.is_empty() || username.len() > 39 {
+        return false;
+    }
+    if username.starts_with('-') || username.ends_with('-') {
+        return false;
+    }
+    let mut last_was_hyphen = false;
+    for c in username.chars() {
+        if c.is_ascii_alphanumeric() {
+            last_was_hyphen = false;
+        } else if c == '-' {
+            if last_was_hyphen {
+                return false;
+            }
+            last_was_hyphen = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_controlling_terminal(pid: u32) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        if let Some(pos) = stat.rfind(')') {
+            let rest = &stat[pos+1..];
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() > 4 {
+                if let Ok(tty_nr) = parts[4].parse::<i32>() {
+                    return tty_nr != 0;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn should_clone_for_process(pid: u32) -> bool {
+    if !has_controlling_terminal(pid) {
+        return false;
+    }
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
+        let comm = comm.trim();
+        let ignore_list = [
+            "ls", "stat", "file", "find", "grep", "rg", "ag", "git",
+            "nautilus", "thunar", "dolphin", "pcmanfm", "finder", "explorer",
+            "lsd", "exa", "colorls", "tree", "du", "df", "xdg-desktop-por",
+            "baloo_file_extr", "tracker-extract", "tracker-miner-f"
+        ];
+        if ignore_list.contains(&comm) {
+            return false;
+        }
+    }
+    true
+}
+
 struct InodesTypes {
     usersInodes: HashMap<String, u64>,
     repositoriesInodes: HashMap<String, u64>,
@@ -40,6 +98,9 @@ struct GithubVirtualFileSystem {
     repositoriesPerUser: HashMap<String, Vec<String>>,
     inodes: HashMap<String, u64>,
     attrs: HashMap<u64, FileAttr>,
+    failed_users: HashSet<String>,
+    last_readdir: HashMap<(u32, u64), SystemTime>,
+    last_readlinks: HashMap<u32, (SystemTime, usize)>,
 }
 
 impl GithubVirtualFileSystem {
@@ -70,6 +131,9 @@ impl GithubVirtualFileSystem {
             repositoriesPerUser: HashMap::new(),
             inodes: inodes,
             attrs: attrs,
+            failed_users: HashSet::new(),
+            last_readdir: HashMap::new(),
+            last_readlinks: HashMap::new(),
         }
     }
     fn getTypeFromPath(fullRepositoryName: &str) -> GithubVirtualFileSystemPath {
@@ -181,9 +245,6 @@ impl GithubVirtualFileSystem {
         return "";
     }
     fn addUser(&mut self, username: &str) -> () {
-        let args = [
-            "repo", "list", username, "--json", "name", "--source", "--jq", ".[].name",
-        ];
         let allUsers = self.getInodesPerType().usersInodes;
         let ignoreUsernames = [
             ".git",
@@ -195,15 +256,29 @@ impl GithubVirtualFileSystem {
             ".hidden"
         ];
         
-        if ignoreUsernames.contains(&username) || allUsers.contains_key(username) {
+        if ignoreUsernames.contains(&username) 
+            || !is_valid_github_username(username)
+            || allUsers.contains_key(username) 
+            || self.failed_users.contains(username) 
+        {
             return;
         }
+
+        let args = [
+            "repo", "list", username, "--json", "name", "--source", "--jq", ".[].name",
+        ];
 
        // println!("args={:?}", args);
         let listOutput = Command::new("gh")
             .args(args)
             .output()
             .expect(format!("Error when running: gh {:?}", args.join(" ").as_str()).as_str());
+
+        if !listOutput.status.success() {
+            self.failed_users.insert(username.to_string());
+            return;
+        }
+
         let stdout = String::from_utf8(listOutput.stdout).unwrap();
         let result: Vec<String> = stdout.split("\n").map(|s| s.to_string()).collect();
         let mut repositoriesPerUser = HashMap::new();
@@ -309,35 +384,101 @@ impl GithubVirtualFileSystem {
 impl Filesystem for GithubVirtualFileSystem {
     fn getattr(&mut self, _req: &Request, _ino: u64, reply: ReplyAttr) {
        // println!("getattr(ino={})", _ino);
-        let ts = SystemTime::now();
-        let attr = FileAttr {
-            ino: _ino,
-            size: 0,
-            blocks: 0,
-            atime: ts,
-            mtime: ts,
-            ctime: ts,
-            crtime: ts,
-            kind: FileType::Directory,
-            perm: 0o755,
-            nlink: 0,
-            uid: 0,
-            gid: 0,
-            rdev: 0,
-            flags: 0,
-            blksize: 0,
-        };
         let ttl = Duration::new(0,0);
-        reply.attr(&ttl, &attr);
+        match self.attrs.get(&_ino) {
+            Some(attr) => {
+                let (currentPathType, fullRepositoryName) = self.getCurrentPathType(_ino);
+                let homeUser = match env::home_dir() {
+                    Some(path) => path.display().to_string(),
+                    None => ".".to_owned(),
+                };
+                let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
+                let hasToBeASymlink = match currentPathType {
+                    GithubVirtualFileSystemPath::RepositoryPath => true,
+                    _ => false,
+                };
+                if hasToBeASymlink {
+                    let mut newAttr = attr.clone();
+                    newAttr.kind = FileType::Symlink;
+                    reply.attr(&ttl, &newAttr);
+                } else {
+                    let mut newAttr = attr.clone();
+                    newAttr.kind = FileType::Directory;
+                    reply.attr(&ttl, &newAttr);
+                }
+            }
+            None => {
+                reply.error(ENOENT);
+            }
+        }
     }
     fn readlink(&mut self, _req: &Request, _ino: u64, reply: ReplyData) {
        // println!("readlink(_ino={})", _ino);
-        let (currentPathType, fullRepositoryName) = self.getCurrentPathType(_ino);
+        let (currentPathType, fullRepositoryName) = {
+            let (path_type, repo_name) = self.getCurrentPathType(_ino);
+            (path_type, repo_name.to_string())
+        };
         let homeUser = match env::home_dir() {
             Some(path) => path.display().to_string(),
             None => ".".to_owned(),
         };
-        let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
+        let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName;
+
+        if let GithubVirtualFileSystemPath::RepositoryPath = currentPathType {
+            let pid = _req.pid();
+            let parent_name = fullRepositoryName.split("/").next().unwrap_or("");
+            let parent_ino = self.inodes.get(parent_name).cloned().unwrap_or(0);
+
+            let now = SystemTime::now();
+
+            let mut is_readdir_scan = false;
+            if let Some(&time) = self.last_readdir.get(&(pid, parent_ino)) {
+                if let Ok(duration) = now.duration_since(time) {
+                    if duration.as_millis() < 1500 {
+                        is_readdir_scan = true;
+                    }
+                }
+            }
+
+            let mut is_multi_readlink_scan = false;
+            if let Some(record) = self.last_readlinks.get_mut(&pid) {
+                if let Ok(duration) = now.duration_since(record.0) {
+                    if duration.as_millis() < 1000 {
+                        record.1 += 1;
+                        if record.1 > 1 {
+                            is_multi_readlink_scan = true;
+                        }
+                    } else {
+                        record.1 = 1;
+                    }
+                }
+                record.0 = now;
+            } else {
+                self.last_readlinks.insert(pid, (now, 1));
+            }
+
+            let is_scan = is_readdir_scan || is_multi_readlink_scan;
+
+            let git_dir = Path::new(&pathToPersist).join(".git");
+            if !git_dir.exists() && should_clone_for_process(pid) && !is_scan {
+                let createPersistPathArgs = [
+                    "-p", &pathToPersist
+                ];
+                Command::new("mkdir")
+                    .args(createPersistPathArgs)
+                    .output()
+                    .expect(format!("Error when running: mkdir {:?}", createPersistPathArgs.join(" ").as_str()).as_str());
+
+                let args = [
+                    "repo", "clone", &fullRepositoryName, "--", &pathToPersist
+                ];
+                Command::new("gh")
+                    .args(args)
+                    .output()
+                    .expect(format!("Error when running: gh {:?}", args.join(" ").as_str()).as_str());
+            }
+        }
+
         reply.data(pathToPersist.as_bytes());
     }
     fn open(&mut self, _req: &Request, _ino: u64, _flags: i32, reply: ReplyOpen) {
@@ -396,15 +537,14 @@ impl Filesystem for GithubVirtualFileSystem {
                 let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
                 let hasToBeASymlink = match currentPathType {
                     GithubVirtualFileSystemPath::UserPath => false,
-                    GithubVirtualFileSystemPath::RepositoryPath => {
-                        let pathAlreadyExists = Path::new(&pathToPersist).exists();
-                        pathAlreadyExists
-                    },
+                    GithubVirtualFileSystemPath::RepositoryPath => true,
                     GithubVirtualFileSystemPath::FilePath => false,
                     GithubVirtualFileSystemPath::None => false,
                 };
                 if !hasToBeASymlink {
-                    reply.entry(&ttl, attr, 0);
+                    let mut newAttr = attr.clone();
+                    newAttr.kind = FileType::Directory;
+                    reply.entry(&ttl, &newAttr, 0);
                     return;
                 }
                 let mut newAttr = attr.clone();
@@ -429,30 +569,26 @@ impl Filesystem for GithubVirtualFileSystem {
         mut reply: ReplyDirectory,
     ) {
        // println!("readdir(ino={}, _fh={}, _offset={})", _ino, _fh, _offset);
-        let inodesPerTypes = self.getInodesPerType();
-       // println!("{:?}", inodesPerTypes.repositoriesInodes);
+        let pid = _req.pid();
+        self.last_readdir.insert((pid, _ino), SystemTime::now());
         let (currentPathType, fullRepositoryName) = self.getCurrentPathType(_ino);
 
-        if _offset == 0 {
-            reply.add(_ino, 0, FileType::Directory, &Path::new("."));
-            reply.add(_ino, 1, FileType::Directory, &Path::new(".."));
-        }
+        let mut entries = Vec::new();
+        entries.push((_ino, FileType::Directory, ".".to_string()));
+        entries.push((_ino, FileType::Directory, "..".to_string()));
+
         match currentPathType {
             GithubVirtualFileSystemPath::UserPath => {
                 let repositories = self.getRepositoriesFromUser(fullRepositoryName);
                 for (repositoryName, inode) in repositories.iter() {
                     let fullpathSplitted = GithubVirtualFileSystem::parseRepositoryName(&repositoryName);
-                    if _offset == 0 {
-                        reply.add(*inode, (*inode) as i64, FileType::Directory, &Path::new(fullpathSplitted[1]));
-                    }
+                    entries.push((*inode, FileType::Symlink, fullpathSplitted[1].to_string()));
                 }
             },
             GithubVirtualFileSystemPath::RepositoryPath => {
                 let files = self.getFilesFromRepo(fullRepositoryName);
                 for (filename, inode) in files.iter() {
-                    if _offset == 0 {
-                        reply.add(*inode, (*inode) as i64, FileType::Directory, &Path::new(filename));
-                    }
+                    entries.push((*inode, FileType::Directory, filename.clone()));
                 }
             },
             GithubVirtualFileSystemPath::FilePath => {},
@@ -461,47 +597,16 @@ impl Filesystem for GithubVirtualFileSystem {
                 return;
             },
         };
+
+        for (i, entry) in entries.iter().enumerate().skip(_offset as usize) {
+            if reply.add(entry.0, (i + 1) as i64, entry.1, &Path::new(&entry.2)) {
+                break;
+            }
+        }
         reply.ok();
     }
     fn access(&mut self, _req: &Request, _ino: u64, _mask: i32, reply: ReplyEmpty) {
        // println!("access(ino={}, _mask={})", _ino, _mask);
-        let (currentPathType, fullRepositoryName) = self.getCurrentPathType(_ino);
-        match currentPathType {
-            GithubVirtualFileSystemPath::UserPath => {
-      
-            },
-            GithubVirtualFileSystemPath::RepositoryPath => {
-                let homeUser = match env::home_dir() {
-                    Some(path) => path.display().to_string(),
-                    None => ".".to_owned(),
-                };
-                let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
-                let createPersistPathArgs = [
-                    "-p", &pathToPersist
-                ];
-                Command::new("mkdir")
-                    .args(createPersistPathArgs)
-                    .output()
-                    .expect(format!("Error when running: mkdir {:?}", createPersistPathArgs.join(" ").as_str()).as_str());
-
-                let args = [
-                    "repo", "clone", fullRepositoryName, "--", &pathToPersist
-                ];
-               // println!("args={:?}", args);
-                let listOutput = Command::new("gh")
-                    .args(args)
-                    .output()
-                    .expect(format!("Error when running: gh {:?}", args.join(" ").as_str()).as_str());
-                let stdout = String::from_utf8(listOutput.stdout).unwrap();
-                let mut pathAttr: FileAttr = *self.attrs.get(&_ino).unwrap();
-                pathAttr.kind = FileType::Symlink;
-                self.attrs.insert(_ino, pathAttr);
-            },
-            GithubVirtualFileSystemPath::FilePath => {},
-            GithubVirtualFileSystemPath::None => {
-       
-            },
-        };
         reply.ok()
     }
 }
