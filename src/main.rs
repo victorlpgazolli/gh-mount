@@ -3,10 +3,9 @@ extern crate libc;
 extern crate time;
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    ReplyOpen, Request,
 };
-use libc::c_int;
-use libc::{EEXIST, ENOENT, ENOSYS, EPERM};
+use libc::{ENOENT, EPERM};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -193,7 +192,7 @@ impl GithubVirtualFileSystem {
                 GithubVirtualFileSystemPath::None => Option::None,
             };
             match repositoryName {
-                Some(repositoryName) => {
+                Some(_repositoryName) => {
                     if pathname.starts_with(username)  {
                         repositoriesFromUser.insert(pathname.as_str().to_string(), (*pathInode) as u64);
                     }
@@ -213,7 +212,7 @@ impl GithubVirtualFileSystem {
         let mut repositoriesInodes = HashMap::new();
         let mut filesInodes = HashMap::new();
         for (pathname, pathInode) in self.inodes.iter() {
-            let fullpathSplitted = GithubVirtualFileSystem::parseRepositoryName(&pathname);
+            let _fullpathSplitted = GithubVirtualFileSystem::parseRepositoryName(&pathname);
             match self.getCurrentPathType(*pathInode).0 {
                 GithubVirtualFileSystemPath::UserPath => usersInodes.insert(pathname.to_string(), pathInode.to_owned()),
                 GithubVirtualFileSystemPath::RepositoryPath =>  repositoriesInodes.insert(pathname.to_string(), pathInode.to_owned()),
@@ -286,7 +285,7 @@ impl GithubVirtualFileSystem {
         self.repositoriesPerUser = repositoriesPerUser;
         let repos = self.repositoriesPerUser.get(username).unwrap();
 
-        let mut index = self.inodes.len() as u64;
+        let index = self.inodes.len() as u64;
         let userInode: u64 = index + 1;
         let ts = SystemTime::now();
         let userAttr = FileAttr {
@@ -392,7 +391,7 @@ impl Filesystem for GithubVirtualFileSystem {
                     Some(path) => path.display().to_string(),
                     None => ".".to_owned(),
                 };
-                let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
+                let _pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
                 let hasToBeASymlink = match currentPathType {
                     GithubVirtualFileSystemPath::RepositoryPath => true,
                     _ => false,
@@ -488,7 +487,7 @@ impl Filesystem for GithubVirtualFileSystem {
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
        // println!("lookup(parent={}, name={})", parent, name.to_str().unwrap());
 
-        let ts = time::now().to_timespec();
+        let _ts = time::now().to_timespec();
         let (currentPathType, fullRepositoryName) = self.getCurrentPathType(parent);
         let inode = match currentPathType {
             GithubVirtualFileSystemPath::UserPath => {
@@ -512,7 +511,7 @@ impl Filesystem for GithubVirtualFileSystem {
                 exampleInode
             },
             GithubVirtualFileSystemPath::None => {
-                let repositories = self.getRepositoriesFromUser(fullRepositoryName);
+                let _repositories = self.getRepositoriesFromUser(fullRepositoryName);
                 self.addUser(name.to_str().unwrap());
                 let inodesPerTypes = self.getInodesPerType();
                 let mut desiredInode = 0;
@@ -534,7 +533,7 @@ impl Filesystem for GithubVirtualFileSystem {
                     Some(path) => path.display().to_string(),
                     None => ".".to_owned(),
                 };
-                let pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
+                let _pathToPersist = homeUser + &"/.config/gh_mount/".to_owned() + &fullRepositoryName.to_owned();
                 let hasToBeASymlink = match currentPathType {
                     GithubVirtualFileSystemPath::UserPath => false,
                     GithubVirtualFileSystemPath::RepositoryPath => true,
