@@ -192,8 +192,8 @@ impl GithubVirtualFileSystem {
                 GithubVirtualFileSystemPath::None => Option::None,
             };
             match repositoryName {
-                Some(_repositoryName) => {
-                    if pathname.starts_with(username)  {
+                Some(repositoryName) => {
+                    if repositoryName[0] == username {
                         repositoriesFromUser.insert(pathname.as_str().to_string(), (*pathInode) as u64);
                     }
                 },
@@ -579,16 +579,24 @@ impl Filesystem for GithubVirtualFileSystem {
         match currentPathType {
             GithubVirtualFileSystemPath::UserPath => {
                 let repositories = self.getRepositoriesFromUser(fullRepositoryName);
-                for (repositoryName, inode) in repositories.iter() {
-                    let fullpathSplitted = GithubVirtualFileSystem::parseRepositoryName(&repositoryName);
-                    entries.push((*inode, FileType::Symlink, fullpathSplitted[1].to_string()));
-                }
+                let mut repo_entries: Vec<(u64, FileType, String)> = repositories
+                    .iter()
+                    .map(|(repositoryName, inode)| {
+                        let fullpathSplitted = GithubVirtualFileSystem::parseRepositoryName(&repositoryName);
+                        (*inode, FileType::Symlink, fullpathSplitted[1].to_string())
+                    })
+                    .collect();
+                repo_entries.sort_by(|a, b| a.2.cmp(&b.2));
+                entries.extend(repo_entries);
             },
             GithubVirtualFileSystemPath::RepositoryPath => {
                 let files = self.getFilesFromRepo(fullRepositoryName);
-                for (filename, inode) in files.iter() {
-                    entries.push((*inode, FileType::Directory, filename.clone()));
-                }
+                let mut file_entries: Vec<(u64, FileType, String)> = files
+                    .iter()
+                    .map(|(filename, inode)| (*inode, FileType::Directory, filename.clone()))
+                    .collect();
+                file_entries.sort_by(|a, b| a.2.cmp(&b.2));
+                entries.extend(file_entries);
             },
             GithubVirtualFileSystemPath::FilePath => {},
             GithubVirtualFileSystemPath::None => {
